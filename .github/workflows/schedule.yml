@@ -1,0 +1,27 @@
+# Hourly: rebuild the dated 48 h schedule at 96 St from the MTA's supplemented
+# GTFS (planned work included) and attach it to the "schedule" release, where
+# the sign downloads it (the firmware's SCHEDULE_URL).
+# The release is a pre-release and never "latest", so firmware updates
+# (releases/latest/download/manifest.json) are unaffected.
+name: schedule
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build schedule
+        run: python3 tools/build_schedule.py --stop Q05S --json schedule-Q05S.json
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view schedule >/dev/null 2>&1 || \
+            gh release create schedule --title "Dated schedule (auto)" --prerelease --latest=false \
+              --notes "Rebuilt hourly by .github/workflows/schedule.yml. Not firmware."
+          gh release upload schedule schedule-Q05S.json --clobber

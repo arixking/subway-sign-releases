@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Timetable at one platform, used to fill gaps where realtime doesn't list a
+train yet (common at a terminal like 96 St).
+
+    python3 tools/build_schedule.py --stop Q05S
+        src/schedule.h: the built-in weekly timetable (fallback)
+    python3 tools/build_schedule.py --stop Q05S --json schedule-Q05S.json
+        dated departures for the next 48 h from the supplemented GTFS, which
+        includes planned work. .github/workflows/schedule.yml runs this hourly
+        and the sign downloads it (SCHEDULE_URL).
+"""
+import argparse, datetime, json, pathlib, time
+from collections import defaultdict
+from zoneinfo import ZoneInfo
+from gtfs_common import ROOT, SUPPLEMENTED_URL, open_gtfs, rows, route_char
+
+NY = ZoneInfo("America/New_York")
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def dated(z, stop, hours=48):
+    """[(epoch, route)] departing `stop` from an hour ago to `hours` ahead."""
+    now = time.time()
+    today = datetime.datetime.now(NY).date()
+    dates = [today + datetime.timedelta(days=d) for d in range(-1, hours // 24 + 2)]
+    active = defaultdict(set)   # date -> service ids
+    for c in rows(z, "calendar.txt"):
+        for d in dates:
+            ds = d.strftime("%Y%m%d")
+            if c["start_date"] <= ds <= c["end_date"] and c[DAYS[d.weekday()]] == "1":
+                active[d].add(c["service_id"])
+    try:
+        for c in rows(z, "calendar_dates.txt"):
+            for d in dates:
+                if c["date"] == d.strftime("%Y%m%d"):
+                    (active[d].add if c["exception_type"] == "1" else active[d].discard)(c["service_id"])
+    except KeyError:
+        pass
+    services = set().union(*active.values()) if active else set()
+    trips = {}
+    for r in rows(z, "trips.txt"):
+        rc = route_char(r["route_id"])
+        if rc and r["service_id"] in services:
+            trips[r["trip_id"]] = (rc, r["service_id"])
+    out = set()
+    for r in rows(z, "stop_times.txt"):
+        if r["stop_id"] != stop or r["trip_id"] not in trips:
+            continue
+        rc, sid = trips[r["trip_id"]]
+        h, m, s = (int(x) for x in (r["departure_time"] or r["arrival_time"]).split(":"))
+        for d in dates:
+            if sid not in active[d]:
+                continue
+            noon = datetime.datetime(d.year, d.month, d.day, 12, tzinfo=NY)   # GTFS times count from noon - 12 h
+            t = noon.timestamp() - 12 * 3600 + h * 3600 + m * 60 + s
+            if now - 3600 <= t <= now + hours * 3600:
+                out.add((int(t), rc))
+    return sorted(out)
+
+
+def write_json(z, stop, path):
+    deps = dated(z, stop)
+    if not deps:
+        raise SystemExit(f"No departures found at {stop} in the next 48 h.")
+    t0 = deps[0][0] - deps[0][0] % 60
+    doc = {"stop": stop, "generated": int(time.time()), "t0": t0,
+           "m": [(t - t0) // 60 for t, _ in deps], "r": "".join(r for _, r in deps)}
+    pathlib.Path(path).write_text(json.dumps(doc, separators=(",", ":")))
+    print(f"wrote {path}: {len(deps)} departures, next {datetime.datetime.fromtimestamp(deps[0][0], NY):%a %H:%M}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stop", default="Q05S", help="platform stop id, e.g. Q05S")
+    ap.add_argument("--zip")
+    ap.add_argument("--refresh", action="store_true")
+    ap.add_argument("--json", help="write dated departures for the next 48 h (supplemented GTFS) here")
+    a = ap.parse_args()
+    if a.json:
+        write_json(open_gtfs(a.zip, a.refresh, SUPPLEMENTED_URL), a.stop, a.json)
+        return
+    z = open_gtfs(a.zip, a.refresh)
+
+    today = datetime.date.today().strftime("%Y%m%d")
+    cal = list(rows(z, "calendar.txt"))
+    current = [c for c in cal if c["start_date"] <= today <= c["end_date"]] or cal
+    kinds = defaultdict(set)   # service_id -> {0 weekday, 1 sat, 2 sun}
+    for c in current:
+        if c["monday"] == "1": kinds[c["service_id"]].add(0)
+        if c["saturday"] == "1": kinds[c["service_id"]].add(1)
+        if c["sunday"] == "1": kinds[c["service_id"]].add(2)
+
+    trips = {}
+    for r in rows(z, "trips.txt"):
+        rc = route_char(r["route_id"])
+        if rc and r["service_id"] in kinds:
+            trips[r["trip_id"]] = (rc, kinds[r["service_id"]])
+
+    deps = [set(), set(), set()]
+    for r in rows(z, "stop_times.txt"):
+        if r["stop_id"] != a.stop or r["trip_id"] not in trips:
+            continue
+        rc, ks = trips[r["trip_id"]]
+        h, m, _ = (int(x) for x in (r["departure_time"] or r["arrival_time"]).split(":"))
+        for k in ks:
+            deps[k].add((h * 60 + m, rc))
+
+    if not any(deps):
+        raise SystemExit(f"No departures found at {a.stop}. Check the stop id in stops.txt.")
+
+    names = ["WKD", "SAT", "SUN"]
+    out = ROOT / "src" / "schedule.h"
+    lines = [
+        "#pragma once",
+        f"// Generated by tools/build_schedule.py --stop {a.stop} on {datetime.date.today()}. Don't edit by hand.",
+        "#include <stdint.h>",
+        "",
+        "struct SchedDep {",
+        "  uint16_t min;   // minutes after the service day's midnight (can pass 1440)",
+        "  char route;",
+        "};",
+        "",
+        f'#define SCHEDULE_STOP "{a.stop}"',
+    ]
+    for k, n in enumerate(names):
+        items = sorted(deps[k])
+        body = ", ".join(f"{{{mn},'{rc}'}}" for mn, rc in items) or "{0,0}"
+        lines.append(f"static const SchedDep SCHED_{n}[] = {{{body}}};")
+    lines.append("static const SchedDep *const SCHED[3] = {SCHED_WKD, SCHED_SAT, SCHED_SUN};")
+    lines.append("static const int SCHED_N[3] = {" + ", ".join(str(len(d)) for d in deps) + "};")
+    lines.append("")
+    out.write_text("\n".join(lines))
+    print(f"wrote {out.relative_to(ROOT)}: weekday {len(deps[0])}, Saturday {len(deps[1])}, Sunday {len(deps[2])} departures")
+
+
+if __name__ == "__main__":
+    main()
